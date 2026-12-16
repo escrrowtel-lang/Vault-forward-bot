@@ -58,9 +58,12 @@ class AccountManager:
     async def load_all(self) -> None:
         """Connect every authorized account. Called on startup."""
         for account in await self.db.list_accounts():
-            self.accounts[account.id] = account
             if not account.is_authorized:
+                # Left behind by an interrupted login (restart or crash). Remove it so it
+                # does not keep occupying one of the account slots.
+                await self._discard_incomplete(account)
                 continue
+            self.accounts[account.id] = account
             try:
                 client = self._client(account.session_file)
                 await client.connect()
@@ -110,8 +113,13 @@ class AccountManager:
         self.accounts[account.id] = account
 
         client = self._client(session_file)
-        await client.connect()
-        sent = await client.send_code_request(phone)
+        try:
+            await client.connect()
+            sent = await client.send_code_request(phone)
+        except Exception:
+            await client.disconnect()
+            await self._discard_incomplete(account)
+            raise
         self.pending[user_id] = PendingLogin(
             label=label, phone=phone, client=client,
             phone_code_hash=sent.phone_code_hash, account_id=account.id,
@@ -147,6 +155,18 @@ class AccountManager:
             session = Path(login.client.session.filename)
             if session.exists():
                 session.unlink()
+
+    async def _discard_incomplete(self, account: Account) -> None:
+        """Delete a login row that never finished, plus its session files."""
+        await self.db.delete_account(account.id)
+        self.accounts.pop(account.id, None)
+        base = self.session_path(account.id)
+        for suffix in (".session", ".session-journal"):
+            path = Path(base + suffix)
+            if path.exists():
+                path.unlink()
+        logging.getLogger("vault.accounts").info(
+            "discarded unfinished login for account %s", account.id)
 
     def _pending(self, user_id: int) -> PendingLogin:
         login = self.pending.get(user_id)
