@@ -346,11 +346,14 @@ class TaskRunner:
                     self.log.info("skipped message %s: %s", msg.id, verdict.reason)
 
             eligible = drop_already_done(eligible, seen)
+            held = False
             for chunk in chunk_ids(eligible, batch_size):
                 await self._resume.wait()
                 if self._stop.is_set():
                     raise StopRequested
-                await self._forward_chunk(source, dest, chunk)
+                if await self._forward_chunk(source, dest, chunk) is False:
+                    held = True
+                    break
                 await self.db.update_task_progress(
                     self.task.id, self.cursor, self.counters.sent,
                     self.counters.failed, self.counters.skipped,
@@ -359,6 +362,11 @@ class TaskRunner:
 
             # Only advance once the whole read batch is recorded. A stop before this
             # point leaves the cursor behind, so the batch is re-read on resume.
+            if held:
+                # Do not move the cursor: the unsent rest of this read batch is read again
+                # on resume. Messages already recorded are excluded, so nothing is re-sent.
+                await self.pause()
+                continue
             self.cursor = messages[-1].id
             await self.db.update_task_progress(
                 self.task.id, self.cursor, self.counters.sent,
@@ -427,9 +435,8 @@ class TaskRunner:
             for mid in ids:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "needs_review", reason)
             self.last_error = "Connection lost during a send; flagged for review. Press Resume."
-            self.log.error("connection lost during batch of %d; paused", len(ids))
-            await self.pause()
-            return
+            self.log.error("connection lost during batch of %d; task will pause", len(ids))
+            return False
 
         returned = dict(zip(ids, results))
         for mid in ids:
