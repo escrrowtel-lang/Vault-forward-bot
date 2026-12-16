@@ -431,11 +431,11 @@ class TaskRunner:
                 raise
             # The send may or may not have reached Telegram. Never resend automatically:
             # flag these rows for review and pause so the operator decides.
-            reason = f"connection lost during send: {exc}"[:500]
+            reason = f"Telegram did not confirm send after retries: {exc}"[:500]
             for mid in ids:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "needs_review", reason)
-            self.last_error = "Connection lost during a send; flagged for review. Press Resume."
-            self.log.error("connection lost during batch of %d; task will pause", len(ids))
+            self.last_error = "Telegram did not confirm a send; flagged for review. Press Resume."
+            self.log.error("send not confirmed for batch of %d after retries; task will pause", len(ids))
             return False
 
         returned = dict(zip(ids, results))
@@ -476,6 +476,17 @@ class TaskRunner:
                 last_exc = exc
                 self.log.warning("RPC error on attempt %d/%d: %s", attempt, attempts, exc)
                 await self._sleep(min(2 ** attempt, 60))
+            except Exception as exc:  # noqa: BLE001
+                if not is_transport_error(exc):
+                    raise
+                # Telegram 'busy' (WorkerBusyTooLongRetryError) or a dropped connection.
+                # Busy means the server did not run the request, so retrying is safe.
+                # Back off longer than RPC errors, since busy periods can last minutes.
+                last_exc = exc
+                self.log.warning("Telegram unavailable on attempt %d/%d: %s", attempt, attempts, exc)
+                self.last_error = f"Telegram busy; retrying ({attempt}/{attempts})"
+                await self._notify(force=True)
+                await self._sleep(min(30 * attempt, 300))
         assert last_exc is not None
         raise last_exc
 
