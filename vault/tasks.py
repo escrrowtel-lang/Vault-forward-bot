@@ -309,8 +309,11 @@ class TaskRunner:
             if self._stop.is_set():
                 raise StopRequested
 
-            messages = [m async for m in self.client.iter_messages(
-                source.entity, reverse=True, min_id=self.cursor, limit=batch_size)]
+            messages = await self._read_batch(source)
+            if messages is None:
+                # Network trouble persisted. Pause instead of failing, so Resume retries.
+                await self.pause()
+                continue
             if not messages:
                 await self._finish("completed")
                 return
@@ -357,10 +360,45 @@ class TaskRunner:
             if self._stop.is_set():
                 raise StopRequested
 
+    async def _read_batch(self, source: ChatRef) -> list | None:
+        """Read the next batch. Reads have no side effects, so transient network and
+        Telegram errors are retried. Returns None if they persist."""
+        attempts = self.settings.max_retries_per_batch
+        for attempt in range(1, attempts + 1):
+            if self._stop.is_set():
+                raise StopRequested
+            try:
+                return [m async for m in self.client.iter_messages(
+                    source.entity, reverse=True, min_id=self.cursor,
+                    limit=self.settings.batch_size)]
+            except FloodWaitError as exc:
+                self.log.warning("FloodWait %ss while reading source", exc.seconds)
+                self.last_error = f"FloodWait {exc.seconds}s; waiting"
+                await self._notify(force=True)
+                await self._sleep(exc.seconds + 1)
+            except (ConnectionError, OSError, RPCError, asyncio.TimeoutError) as exc:
+                self.log.warning("read failed (attempt %d/%d): %s", attempt, attempts, exc)
+                self.last_error = f"Network issue, retrying ({attempt}/{attempts})"
+                await self._notify(force=True)
+                await self._sleep(min(2 ** attempt, 60))
+        self.log.error("source read failed after %d attempts; pausing", attempts)
+        self.last_error = "Network trouble reading source. Press Resume to retry."
+        return None
+
     async def _forward_chunk(self, source: ChatRef, dest: ChatRef, ids: list[int]) -> None:
         await self.db.mark_pending(self.task.id, source.chat_id, ids)
         try:
             results = await self._forward_with_retries(source, dest, ids)
+        except (ConnectionError, OSError) as exc:
+            # The send may or may not have reached Telegram. Never resend automatically:
+            # flag these rows for review and pause so the operator decides.
+            reason = f"connection lost during send: {exc}"[:500]
+            for mid in ids:
+                await self.db.mark_result(self.task.id, source.chat_id, mid, "needs_review", reason)
+            self.last_error = "Connection lost during a send; flagged for review. Press Resume."
+            self.log.error("connection lost during batch of %d; paused", len(ids))
+            await self.pause()
+            return
         except ChatForwardsRestrictedError:
             # Telegram refused forwarding from this source. Record and skip; never work around it.
             for mid in ids:
