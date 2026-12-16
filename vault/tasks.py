@@ -58,6 +58,15 @@ ACCESS_ERRORS = (
 TERMINAL_STATES = ("completed", "failed", "stopped")
 
 
+def is_transport_error(exc: BaseException) -> bool:
+    """True for network failures. Telethon raises ValueError('Request was unsuccessful
+    N time(s)') when a request cannot get through after its internal retries, so that
+    message is matched explicitly."""
+    if isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError)):
+        return True
+    return isinstance(exc, ValueError) and "Request was unsuccessful" in str(exc)
+
+
 class TaskError(RuntimeError):
     """A user-facing error (bad link, no access, etc.)."""
 
@@ -376,7 +385,9 @@ class TaskRunner:
                 self.last_error = f"FloodWait {exc.seconds}s; waiting"
                 await self._notify(force=True)
                 await self._sleep(exc.seconds + 1)
-            except (ConnectionError, OSError, RPCError, asyncio.TimeoutError) as exc:
+            except Exception as exc:  # noqa: BLE001
+                if not (is_transport_error(exc) or isinstance(exc, RPCError)):
+                    raise
                 self.log.warning("read failed (attempt %d/%d): %s", attempt, attempts, exc)
                 self.last_error = f"Network issue, retrying ({attempt}/{attempts})"
                 await self._notify(force=True)
@@ -389,16 +400,6 @@ class TaskRunner:
         await self.db.mark_pending(self.task.id, source.chat_id, ids)
         try:
             results = await self._forward_with_retries(source, dest, ids)
-        except (ConnectionError, OSError) as exc:
-            # The send may or may not have reached Telegram. Never resend automatically:
-            # flag these rows for review and pause so the operator decides.
-            reason = f"connection lost during send: {exc}"[:500]
-            for mid in ids:
-                await self.db.mark_result(self.task.id, source.chat_id, mid, "needs_review", reason)
-            self.last_error = "Connection lost during a send; flagged for review. Press Resume."
-            self.log.error("connection lost during batch of %d; paused", len(ids))
-            await self.pause()
-            return
         except ChatForwardsRestrictedError:
             # Telegram refused forwarding from this source. Record and skip; never work around it.
             for mid in ids:
@@ -416,6 +417,18 @@ class TaskRunner:
                 self.counters.failed += 1
             self.last_error = reason
             self.log.error("batch of %d failed: %s", len(ids), reason)
+            return
+        except Exception as exc:  # noqa: BLE001
+            if not is_transport_error(exc):
+                raise
+            # The send may or may not have reached Telegram. Never resend automatically:
+            # flag these rows for review and pause so the operator decides.
+            reason = f"connection lost during send: {exc}"[:500]
+            for mid in ids:
+                await self.db.mark_result(self.task.id, source.chat_id, mid, "needs_review", reason)
+            self.last_error = "Connection lost during a send; flagged for review. Press Resume."
+            self.log.error("connection lost during batch of %d; paused", len(ids))
+            await self.pause()
             return
 
         returned = dict(zip(ids, results))
