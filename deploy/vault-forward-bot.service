@@ -1,0 +1,34 @@
+[Unit]
+Description=Vault Forward Bot (Telegram Original Forward task system)
+Documentation=https://github.com/escrrowtel-lang/Vault-forward-bot
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=vault
+Group=vault
+WorkingDirectory=/opt/vault-forward-bot
+EnvironmentFile=/opt/vault-forward-bot/.env
+ExecStart=/opt/vault-forward-bot/.venv/bin/python -m vault.main
+Restart=always
+RestartSec=5
+# Give running task loops time to halt cleanly; they resume on next start.
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/vault-forward-bot/data /opt/vault-forward-bot/logs
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vault-forward-bot
+
+[Install]
+WantedBy=multi-user.target
