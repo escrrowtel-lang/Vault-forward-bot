@@ -2,9 +2,9 @@
 
 Each task belongs to exactly one account and runs its own asyncio loop, so
 tasks on different accounts run simultaneously.
-Messages are sent as clean copies: no "Forwarded from" header (source
-channel/group hidden) and captions stripped. Restricted sources are still
-skipped and reported, never bypassed.
+Only photos and videos are copied (no captions, no text messages, no
+"Forwarded from" header). All other message types are skipped. Restricted
+sources are still skipped and reported, never bypassed.
 
 Delivery guarantees:
 - A message is recorded in processed_items before it is sent and updated after.
@@ -335,7 +335,14 @@ class TaskRunner:
                     continue
                 verdict = classify_message(_facts(msg), source_forward_restricted=restricted)
                 if verdict.decision is Decision.FORWARD:
-                    eligible.append(msg.id)
+                    # Only photos and videos — no text, documents, audio, etc.
+                    if getattr(msg, "photo", None) or getattr(msg, "video", None):
+                        eligible.append(msg.id)
+                    else:
+                        await self.db.mark_result(self.task.id, source.chat_id, msg.id,
+                                                  "skipped", "not photo or video")
+                        self.counters.skipped += 1
+                        self.log.info("skipped message %s: not photo or video", msg.id)
                 else:
                     await self.db.mark_result(self.task.id, source.chat_id, msg.id,
                                               "skipped", verdict.reason)
@@ -443,15 +450,13 @@ class TaskRunner:
                       self.counters.sent, self.counters.failed)
 
     async def _copy_one(self, dest: ChatRef, msg: Message) -> Message | None:
-        """Clean copy: no source attribution; media sent without caption."""
-        if msg.media:
+        """Copy only photo/video with no source tag and no caption."""
+        if getattr(msg, "photo", None) or getattr(msg, "video", None):
             return await self.client.send_file(
                 dest.entity,
                 file=msg.media,
                 caption=None,
             )
-        if msg.text:
-            return await self.client.send_message(dest.entity, message=msg.text)
         return None
 
     async def _forward_with_retries(self, source: ChatRef, dest: ChatRef, ids: list[int]) -> list:
