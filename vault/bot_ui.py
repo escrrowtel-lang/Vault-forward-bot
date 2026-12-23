@@ -116,10 +116,6 @@ class ControlBot:
         elif command == "/cancel":
             await self._cancel_flow(event.sender_id)
             await self._show(event, "Cancelled.", MENU)
-        elif command in ("/addadmin", "/removeadmin", "/admins"):
-            await self._admin_command(event, command)
-        elif command == "/removeaccount":
-            await self._remove_account_command(event)
         else:
             await self._show(event, "Unknown command. Use /menu.", MENU)
 
@@ -196,49 +192,6 @@ class ControlBot:
         return message
 
     # ---------- admin management (owners only) ----------
-
-    async def _admin_command(self, event, command: str) -> None:
-        if not self._is_owner(event.sender_id):
-            await event.respond("Only the owner can manage admins.")
-            return
-        args = event.raw_text.split()[1:]
-        if command == "/admins":
-            extras = sorted(self.extra_admins)
-            owners = sorted(self.settings.admin_user_ids)
-            text = ("Owners (from .env): " + ", ".join(map(str, owners)) +
-                    "\nAdded admins: " + (", ".join(map(str, extras)) or "none"))
-            await event.respond(text, parse_mode=None)
-            return
-        if len(args) != 1 or not args[0].isdigit():
-            await event.respond(f"Usage: {command} <numeric Telegram user ID>", parse_mode=None)
-            return
-        target = int(args[0])
-        if command == "/addadmin":
-            if target in self.settings.admin_user_ids:
-                await event.respond("That ID is already an owner.", parse_mode=None)
-                return
-            await event.respond(await self._set_admin(event.sender_id, target, add=True), parse_mode=None)
-        else:  # /removeadmin
-            if target in self.settings.admin_user_ids:
-                await event.respond("Owners cannot be removed here. Edit ADMIN_USER_IDS in .env.",
-                                    parse_mode=None)
-                return
-            await event.respond(await self._set_admin(event.sender_id, target, add=False), parse_mode=None)
-
-    async def _remove_account_command(self, event) -> None:
-        # Usage: /removeaccount <id> yes   (the word "yes" is required, since task history is deleted)
-        args = event.raw_text.split()[1:]
-        if len(args) != 2 or not args[0].isdigit() or args[1].lower() != "yes":
-            await event.respond("Usage: /removeaccount <account id> yes\n"
-                                "This deletes the account and its task history. Check ids with /menu > Accounts.",
-                                parse_mode=None)
-            return
-        account_id = int(args[0])
-        try:
-            message = await self._remove_account(account_id)
-        except RemovalError as exc:
-            message = f"Not removed: {exc}"
-        await event.respond(message, parse_mode=None)
 
     # ---------- helpers ----------
 
