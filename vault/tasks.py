@@ -381,7 +381,8 @@ class TaskRunner:
         """Read the next batch. Reads have no side effects, so transient network and
         Telegram errors are retried. Returns None if they persist."""
         attempts = self.settings.max_retries_per_batch
-        for attempt in range(1, attempts + 1):
+        transient = 0
+        while True:
             if self._stop.is_set():
                 raise StopRequested
             try:
@@ -389,6 +390,8 @@ class TaskRunner:
                     source.entity, reverse=True, min_id=self.cursor,
                     limit=self.settings.batch_size)]
             except FloodWaitError as exc:
+                # A FloodWait is Telegram asking us to wait, not a failure: wait the
+                # exact time and retry without spending the transient-error budget.
                 self.log.warning("FloodWait %ss while reading source", exc.seconds)
                 self.last_error = f"FloodWait {exc.seconds}s; waiting"
                 await self._notify(force=True)
@@ -396,10 +399,13 @@ class TaskRunner:
             except Exception as exc:  # noqa: BLE001
                 if not (is_transport_error(exc) or isinstance(exc, RPCError)):
                     raise
-                self.log.warning("read failed (attempt %d/%d): %s", attempt, attempts, exc)
-                self.last_error = f"Network issue, retrying ({attempt}/{attempts})"
+                transient += 1
+                if transient >= attempts:
+                    break
+                self.log.warning("read failed (attempt %d/%d): %s", transient, attempts, exc)
+                self.last_error = f"Network issue, retrying ({transient}/{attempts})"
                 await self._notify(force=True)
-                await self._sleep(min(2 ** attempt, 60))
+                await self._sleep(min(2 ** transient, 60))
         self.log.error("source read failed after %d attempts; pausing", attempts)
         self.last_error = "Network trouble reading source. Press Resume to retry."
         return None
@@ -454,8 +460,8 @@ class TaskRunner:
 
     async def _forward_with_retries(self, source: ChatRef, dest: ChatRef, ids: list[int]) -> list:
         attempts = self.settings.max_retries_per_batch
-        last_exc: Exception | None = None
-        for attempt in range(1, attempts + 1):
+        transient = 0
+        while True:
             if self._stop.is_set():
                 raise StopRequested
             try:
@@ -463,7 +469,9 @@ class TaskRunner:
                     dest.entity, ids, from_peer=source.entity)
                 return list(result) if isinstance(result, list) else [result]
             except FloodWaitError as exc:
-                self.log.warning("FloodWait %ss (attempt %d/%d)", exc.seconds, attempt, attempts)
+                # Rate limit: wait exactly what Telegram asks, then retry. This does not
+                # count against the transient-error budget, so a long limit never fails a batch.
+                self.log.warning("FloodWait %ss; waiting before retry", exc.seconds)
                 self.last_error = f"FloodWait {exc.seconds}s; waiting"
                 await self._notify(force=True)
                 await self._sleep(exc.seconds + 1)
@@ -473,22 +481,25 @@ class TaskRunner:
             except ChatForwardsRestrictedError:
                 raise
             except RPCError as exc:
-                last_exc = exc
-                self.log.warning("RPC error on attempt %d/%d: %s", attempt, attempts, exc)
-                await self._sleep(min(2 ** attempt, 60))
+                transient += 1
+                self.log.warning("RPC error on attempt %d/%d: %s", transient, attempts, exc)
+                if transient >= attempts:
+                    raise
+                await self._sleep(min(2 ** transient, 60))
             except Exception as exc:  # noqa: BLE001
                 if not is_transport_error(exc):
                     raise
                 # Telegram 'busy' (WorkerBusyTooLongRetryError) or a dropped connection.
                 # Busy means the server did not run the request, so retrying is safe.
                 # Back off longer than RPC errors, since busy periods can last minutes.
-                last_exc = exc
-                self.log.warning("Telegram unavailable on attempt %d/%d: %s", attempt, attempts, exc)
-                self.last_error = f"Telegram busy; retrying ({attempt}/{attempts})"
+                transient += 1
+                self.log.warning("Telegram unavailable on attempt %d/%d: %s",
+                                 transient, attempts, exc)
+                self.last_error = f"Telegram busy; retrying ({transient}/{attempts})"
+                if transient >= attempts:
+                    raise
                 await self._notify(force=True)
-                await self._sleep(min(30 * attempt, 300))
-        assert last_exc is not None
-        raise last_exc
+                await self._sleep(min(30 * transient, 300))
 
     async def _finish(self, status: str) -> None:
         if self._halting:
