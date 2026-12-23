@@ -26,6 +26,7 @@ MENU = [
     [Button.inline("Select Account", b"a:acc_pick"), Button.inline("New Task", b"a:task_new")],
     [Button.inline("Active Tasks", b"a:tasks_active"), Button.inline("Task History", b"a:history")],
     [Button.inline("Statistics", b"a:stats"), Button.inline("Forwarding Settings", b"a:settings")],
+    [Button.inline("Admins", b"a:admins"), Button.inline("Remove Account", b"a:acc_remove")],
 ]
 BACK = [Button.inline("Back to menu", b"a:menu")]
 
@@ -169,6 +170,31 @@ class ControlBot:
             log.exception("button handler failed")
             await event.answer(f"Error: {exc}"[:180], alert=True)
 
+    # ---------- shared admin and removal logic (commands and buttons both use these) ----------
+
+    async def _set_admin(self, sender: int, target: int, add: bool) -> str:
+        if not self._is_owner(sender):
+            return "Only the owner can manage admins."
+        if target in self.settings.admin_user_ids:
+            return "That ID is an owner (set in .env), so it cannot be changed here."
+        if add:
+            await self.db.add_bot_admin(target, sender)
+            self.extra_admins.add(target)
+            return f"Added admin {target}."
+        removed = await self.db.remove_bot_admin(target)
+        self.extra_admins.discard(target)
+        return f"Removed admin {target}." if removed else "That ID was not an added admin."
+
+    async def _remove_account(self, account_id: int) -> str:
+        if self.tasks and any(r.task.account_id == account_id for r in self.tasks.active()):
+            return "That account has a running or paused task. Stop it first."
+        message = await remove_account(self.settings, self.db, account_id)
+        client = self.accounts.clients.pop(account_id, None)
+        if client is not None:
+            await client.disconnect()
+        self.accounts.accounts.pop(account_id, None)
+        return message
+
     # ---------- admin management (owners only) ----------
 
     async def _admin_command(self, event, command: str) -> None:
@@ -191,18 +217,13 @@ class ControlBot:
             if target in self.settings.admin_user_ids:
                 await event.respond("That ID is already an owner.", parse_mode=None)
                 return
-            await self.db.add_bot_admin(target, event.sender_id)
-            self.extra_admins.add(target)
-            await event.respond(f"Added admin {target}.", parse_mode=None)
+            await event.respond(await self._set_admin(event.sender_id, target, add=True), parse_mode=None)
         else:  # /removeadmin
             if target in self.settings.admin_user_ids:
                 await event.respond("Owners cannot be removed here. Edit ADMIN_USER_IDS in .env.",
                                     parse_mode=None)
                 return
-            removed = await self.db.remove_bot_admin(target)
-            self.extra_admins.discard(target)
-            await event.respond(f"Removed admin {target}." if removed else "That ID was not an added admin.",
-                                parse_mode=None)
+            await event.respond(await self._set_admin(event.sender_id, target, add=False), parse_mode=None)
 
     async def _remove_account_command(self, event) -> None:
         # Usage: /removeaccount <id> yes   (the word "yes" is required, since task history is deleted)
@@ -213,18 +234,10 @@ class ControlBot:
                                 parse_mode=None)
             return
         account_id = int(args[0])
-        if self.tasks and any(r.task.account_id == account_id for r in self.tasks.active()):
-            await event.respond("That account has a running or paused task. Stop it first.", parse_mode=None)
-            return
         try:
-            message = await remove_account(self.settings, self.db, account_id)
+            message = await self._remove_account(account_id)
         except RemovalError as exc:
-            await event.respond(f"Not removed: {exc}", parse_mode=None)
-            return
-        client = self.accounts.clients.pop(account_id, None)
-        if client is not None:
-            await client.disconnect()
-        self.accounts.accounts.pop(account_id, None)
+            message = f"Not removed: {exc}"
         await event.respond(message, parse_mode=None)
 
     # ---------- helpers ----------
@@ -296,6 +309,56 @@ class ControlBot:
         self.awaiting[event.sender_id] = "acc_label"
         await self._show(event, "Add account. Send a short label for this account (e.g. 'main').\n"
                                 "Send /cancel to stop.", None)
+
+    async def _act_admins(self, event, arg: str) -> None:
+        if not self._is_owner(event.sender_id):
+            await self._show(event, "Only the owner can manage admins.", MENU)
+            return
+        owners = ", ".join(map(str, sorted(self.settings.admin_user_ids)))
+        extras = ", ".join(map(str, sorted(self.extra_admins))) or "none"
+        await self._show(event, f"Owners (from .env): {owners}\nAdded admins: {extras}", [
+            [Button.inline("Add admin", b"a:admin_add"), Button.inline("Remove admin", b"a:admin_rm")],
+            BACK,
+        ])
+
+    async def _act_admin_add(self, event, arg: str) -> None:
+        if not self._is_owner(event.sender_id):
+            raise AccountError("Only the owner can manage admins.")
+        self.awaiting[event.sender_id] = "admin_add"
+        await self._show(event, "Send the numeric Telegram user ID to add as admin.", None)
+
+    async def _act_admin_rm(self, event, arg: str) -> None:
+        if not self._is_owner(event.sender_id):
+            raise AccountError("Only the owner can manage admins.")
+        self.awaiting[event.sender_id] = "admin_remove"
+        await self._show(event, "Send the numeric Telegram user ID to remove from admins.", None)
+
+    async def _act_acc_remove(self, event, arg: str) -> None:
+        accounts = await self.db.list_accounts()
+        if not accounts:
+            await self._show(event, "No accounts to remove.", MENU)
+            return
+        buttons = [[Button.inline(f"Remove #{a.id} {a.label}", f"a:acc_rm:{a.id}".encode())]
+                   for a in accounts] + [BACK]
+        await self._show(event, "Choose an account to remove. This also deletes its task history.", buttons)
+
+    async def _act_acc_rm(self, event, arg: str) -> None:
+        account_id = int(arg)
+        account = await self.db.get_account(account_id)
+        if account is None:
+            raise AccountError("That account no longer exists.")
+        await self._show(event, f"Remove account #{account_id} ({account.label})? "
+                                "This deletes its session and task history.", [
+            [Button.inline("Yes, remove it", f"a:acc_rmyes:{account_id}".encode()),
+             Button.inline("No", b"a:acc_remove")],
+        ])
+
+    async def _act_acc_rmyes(self, event, arg: str) -> None:
+        try:
+            message = await self._remove_account(int(arg))
+        except RemovalError as exc:
+            message = f"Not removed: {exc}"
+        await self._show(event, message, MENU)
 
     async def _act_login_cancel(self, event, arg: str) -> None:
         await self._cancel_flow(event.sender_id)
@@ -448,6 +511,11 @@ class ControlBot:
         elif step == "acc_password":
             await self.accounts.submit_password(uid, text)
             await self._show(event, "Account connected and ready.", MENU)
+        elif step in ("admin_add", "admin_remove"):
+            if not text.isdigit():
+                raise AccountError("Send a numeric Telegram user ID.")
+            message = await self._set_admin(uid, int(text), add=(step == "admin_add"))
+            await self._show(event, message, MENU)
         elif step in ("task_src", "task_dst"):
             draft = self._draft(uid)
             client = self.accounts.get_client(draft.account_id)
@@ -483,7 +551,7 @@ class ControlBot:
         return runner
 
 
-MENU_TEXT = "Vault Forward Bot - Original Forward control panel. Choose an action:"
+MENU_TEXT = "Vault Forward Bot - control panel (updated: Admins and Remove Account buttons added). Choose an action:"
 
 
 def task_controls(task_id: int, status: str) -> list:

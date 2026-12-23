@@ -97,13 +97,27 @@ async def resolve_chat(client: TelegramClient, ref: str) -> ChatRef:
     raw = ref.strip()
     if not raw:
         raise TaskError("Empty chat reference")
-    target: Any = int(raw) if re.fullmatch(r"-?\d+", raw) else raw
-    try:
-        entity = await client.get_entity(target)
-    except (ValueError, UsernameInvalidError, UsernameNotOccupiedError) as exc:
-        raise TaskError(f"Could not find a public chat for {raw!r}") from exc
-    except ACCESS_ERRORS as exc:
-        raise TaskError(f"This account has no access to {raw!r}") from exc
+    if re.fullmatch(r"-?\d+", raw):
+        # Numeric IDs of private chats are only found through the account's own dialogs.
+        # Telethon's get_entity() cannot resolve them from a bare ID on a fresh session.
+        wanted = int(raw)
+        entity = None
+        async for dialog in client.iter_dialogs():
+            if dialog.id == wanted:
+                entity = dialog.entity
+                break
+        if entity is None:
+            raise TaskError(
+                f"{raw} is not in this account's chat list. Join that group/channel "
+                "with this account first, then send the ID again."
+            )
+    else:
+        try:
+            entity = await client.get_entity(raw)
+        except (ValueError, UsernameInvalidError, UsernameNotOccupiedError) as exc:
+            raise TaskError(f"Could not find a public chat for {raw!r}") from exc
+        except ACCESS_ERRORS as exc:
+            raise TaskError(f"This account has no access to {raw!r}") from exc
     title = getattr(entity, "title", None) or getattr(entity, "first_name", None) or str(raw)
     return ChatRef(entity=entity, chat_id=utils.get_peer_id(entity), title=title)
 
