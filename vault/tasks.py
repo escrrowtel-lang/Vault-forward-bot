@@ -61,9 +61,7 @@ TERMINAL_STATES = ("completed", "failed", "stopped")
 
 
 def is_transport_error(exc: BaseException) -> bool:
-    """True for network failures. Telethon raises ValueError('Request was unsuccessful
-    N time(s)') when a request cannot get through after its internal retries, so that
-    message is matched explicitly."""
+    """True for network failures. Telethon raises ValueError('Request was unsuccessful\n    N time(s)') when a request cannot get through after its internal retries, so that\n    message is matched explicitly."""
     if isinstance(exc, (ConnectionError, OSError, asyncio.TimeoutError)):
         return True
     return isinstance(exc, ValueError) and "Request was unsuccessful" in str(exc)
@@ -99,7 +97,7 @@ async def resolve_chat(client: TelegramClient, ref: str) -> ChatRef:
     raw = ref.strip()
     if not raw:
         raise TaskError("Empty chat reference")
-    if re.fullmatch(r"-?\d+", raw):
+    if re.fullmatch(r"-?\\d+", raw):
         # Numeric IDs of private chats are only found through the account's own dialogs.
         # Telethon's get_entity() cannot resolve them from a bare ID on a fresh session.
         wanted = int(raw)
@@ -569,21 +567,20 @@ class TaskRunner:
 class TaskManager:
     """Creates, controls and restores task runners."""
 
-    def __init__(self, settings: Settings, db: Database, clients: dict[int, TelegramClient],
+    def __init__(self, settings: Settings, db: Database,
+                 client_for: Callable[[int], TelegramClient],
+                 label_for: Callable[[int], str],
                  on_update: ProgressCallback | None = None):
         self.settings = settings
         self.db = db
-        self.clients = clients
+        self._client_for = client_for
+        self._label_for = label_for
         self.on_update = on_update
         self.runners: dict[int, TaskRunner] = {}
 
-    def _label_for(self, account_id: int) -> str:
-        return f"account_{account_id}"
-
     def _runner(self, task: Task) -> TaskRunner:
-        client = self.clients[task.account_id]
         return TaskRunner(
-            settings=self.settings, db=self.db, client=client,
+            settings=self.settings, db=self.db, client=self._client_for(task.account_id),
             task=task, account_label=self._label_for(task.account_id), on_update=self.on_update,
         )
 
