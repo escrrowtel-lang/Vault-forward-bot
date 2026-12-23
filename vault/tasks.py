@@ -1,9 +1,10 @@
 """Original Forward task engine.
 
 Each task belongs to exactly one account and runs its own asyncio loop, so
-tasks on different accounts run simultaneously. Messages are forwarded with
-Telegram's native forwardMessages, which keeps sender, caption and source
-attribution intact. Restricted sources are skipped and reported, never bypassed.
+tasks on different accounts run simultaneously.
+Messages are sent as clean copies: no "Forwarded from" header (source
+channel/group hidden) and captions stripped. Restricted sources are still
+skipped and reported, never bypassed.
 
 Delivery guarantees:
 - A message is recorded in processed_items before it is sent and updated after.
@@ -432,52 +433,78 @@ class TaskRunner:
             dest_msg = returned.get(mid)
             if dest_msg is None:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "failed",
-                                          "Telegram returned no forwarded message")
+                                          "Telegram returned no copied message")
                 self.counters.failed += 1
             else:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "sent",
                                           destination_message_id=dest_msg.id)
                 self.counters.sent += 1
-        self.log.info("forwarded batch of %d (sent=%d failed=%d)", len(ids),
+        self.log.info("copied batch of %d (sent=%d failed=%d) — source+caption hidden", len(ids),
                       self.counters.sent, self.counters.failed)
 
+    async def _copy_one(self, dest: ChatRef, msg: Message) -> Message | None:
+        """Clean copy: no source attribution; media sent without caption."""
+        if msg.media:
+            return await self.client.send_file(
+                dest.entity,
+                file=msg.media,
+                caption=None,
+            )
+        if msg.text:
+            return await self.client.send_message(dest.entity, message=msg.text)
+        return None
+
     async def _forward_with_retries(self, source: ChatRef, dest: ChatRef, ids: list[int]) -> list:
+        """Copy media without Forwarded-from header and without captions."""
         attempts = self.settings.max_retries_per_batch
-        transient = 0
-        while True:
-            if self._stop.is_set():
-                raise StopRequested
-            try:
-                result = await self.client.forward_messages(
-                    dest.entity, ids, from_peer=source.entity)
-                return list(result) if isinstance(result, list) else [result]
-            except FloodWaitError as exc:
-                self.log.warning("FloodWait %ss; waiting before retry", exc.seconds)
-                self.last_error = f"FloodWait {exc.seconds}s; waiting"
-                await self._notify(force=True)
-                await self._sleep(exc.seconds + 1)
-            except SlowModeWaitError as exc:
-                self.log.warning("slow mode wait %ss", exc.seconds)
-                await self._sleep(exc.seconds + 1)
-            except ChatForwardsRestrictedError:
-                raise
-            except RPCError as exc:
-                transient += 1
-                self.log.warning("RPC error on attempt %d/%d: %s", transient, attempts, exc)
-                if transient >= attempts:
+        messages = await self.client.get_messages(source.entity, ids=ids)
+        by_id = {m.id: m for m in messages if m is not None}
+        results: list = []
+
+        for mid in ids:
+            msg = by_id.get(mid)
+            if msg is None:
+                results.append(None)
+                continue
+
+            transient = 0
+            while True:
+                if self._stop.is_set():
+                    raise StopRequested
+                try:
+                    sent = await self._copy_one(dest, msg)
+                    results.append(sent)
+                    break
+                except FloodWaitError as exc:
+                    self.log.warning("FloodWait %ss; waiting before retry", exc.seconds)
+                    self.last_error = f"FloodWait {exc.seconds}s; waiting"
+                    await self._notify(force=True)
+                    await self._sleep(exc.seconds + 1)
+                except SlowModeWaitError as exc:
+                    self.log.warning("slow mode wait %ss", exc.seconds)
+                    await self._sleep(exc.seconds + 1)
+                except ChatForwardsRestrictedError:
                     raise
-                await self._sleep(min(2 ** transient, 60))
-            except Exception as exc:
-                if not is_transport_error(exc):
-                    raise
-                transient += 1
-                self.log.warning("Telegram unavailable on attempt %d/%d: %s",
-                                 transient, attempts, exc)
-                self.last_error = f"Telegram busy; retrying ({transient}/{attempts})"
-                if transient >= attempts:
-                    raise
-                await self._notify(force=True)
-                await self._sleep(min(30 * transient, 300))
+                except RPCError as exc:
+                    transient += 1
+                    self.log.warning("RPC error on attempt %d/%d for msg %s: %s",
+                                     transient, attempts, mid, exc)
+                    if transient >= attempts:
+                        raise
+                    await self._sleep(min(2 ** transient, 60))
+                except Exception as exc:
+                    if not is_transport_error(exc):
+                        raise
+                    transient += 1
+                    self.log.warning("Telegram unavailable on attempt %d/%d for msg %s: %s",
+                                     transient, attempts, mid, exc)
+                    self.last_error = f"Telegram busy; retrying ({transient}/{attempts})"
+                    if transient >= attempts:
+                        raise
+                    await self._notify(force=True)
+                    await self._sleep(min(30 * transient, 300))
+
+        return results
 
     async def _finish(self, status: str) -> None:
         if self._halting:
