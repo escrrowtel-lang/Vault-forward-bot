@@ -51,6 +51,7 @@ class ControlBot:
         self.awaiting: dict[int, str] = {}  # operator id -> expected text input
         self.pending_labels: dict[int, str] = {}  # operator id -> label during Add Account
         self.status_msgs: dict[int, tuple[int, int]] = {}  # task id -> (chat, message)
+        self.extra_admins: set[int] = set()  # added at runtime with /addadmin
 
     # ---------- startup ----------
 
@@ -63,13 +64,18 @@ class ControlBot:
         self.client.add_event_handler(self._on_command, events.NewMessage(incoming=True, func=lambda e: e.raw_text and e.raw_text.startswith("/")))
         self.client.add_event_handler(self._on_text, events.NewMessage(incoming=True, func=lambda e: e.raw_text and not e.raw_text.startswith("/")))
         self.client.add_event_handler(self._on_button, events.CallbackQuery())
-        log.info("control panel online")
+        self.extra_admins = set(await self.db.list_bot_admins())
+        log.info("control panel online (%d extra admin(s))", len(self.extra_admins))
 
     async def stop(self) -> None:
         if self.client:
             await self.client.disconnect()
 
     def _allowed(self, user_id: int) -> bool:
+        return user_id in self.settings.admin_user_ids or user_id in self.extra_admins
+
+    def _is_owner(self, user_id: int) -> bool:
+        # Owners come from ADMIN_USER_IDS in .env. Only owners manage other admins.
         return user_id in self.settings.admin_user_ids
 
     # ---------- progress (called by the task engine) ----------
@@ -108,6 +114,8 @@ class ControlBot:
         elif command == "/cancel":
             await self._cancel_flow(event.sender_id)
             await self._show(event, "Cancelled.", MENU)
+        elif command in ("/addadmin", "/removeadmin", "/admins"):
+            await self._admin_command(event, command)
         else:
             await self._show(event, "Unknown command. Use /menu.", MENU)
 
@@ -157,6 +165,41 @@ class ControlBot:
         except Exception as exc:  # noqa: BLE001
             log.exception("button handler failed")
             await event.answer(f"Error: {exc}"[:180], alert=True)
+
+    # ---------- admin management (owners only) ----------
+
+    async def _admin_command(self, event, command: str) -> None:
+        if not self._is_owner(event.sender_id):
+            await event.respond("Only the owner can manage admins.")
+            return
+        args = event.raw_text.split()[1:]
+        if command == "/admins":
+            extras = sorted(self.extra_admins)
+            owners = sorted(self.settings.admin_user_ids)
+            text = ("Owners (from .env): " + ", ".join(map(str, owners)) +
+                    "\nAdded admins: " + (", ".join(map(str, extras)) or "none"))
+            await event.respond(text, parse_mode=None)
+            return
+        if len(args) != 1 or not args[0].isdigit():
+            await event.respond(f"Usage: {command} <numeric Telegram user ID>", parse_mode=None)
+            return
+        target = int(args[0])
+        if command == "/addadmin":
+            if target in self.settings.admin_user_ids:
+                await event.respond("That ID is already an owner.", parse_mode=None)
+                return
+            await self.db.add_bot_admin(target, event.sender_id)
+            self.extra_admins.add(target)
+            await event.respond(f"Added admin {target}.", parse_mode=None)
+        else:  # /removeadmin
+            if target in self.settings.admin_user_ids:
+                await event.respond("Owners cannot be removed here. Edit ADMIN_USER_IDS in .env.",
+                                    parse_mode=None)
+                return
+            removed = await self.db.remove_bot_admin(target)
+            self.extra_admins.discard(target)
+            await event.respond(f"Removed admin {target}." if removed else "That ID was not an added admin.",
+                                parse_mode=None)
 
     # ---------- helpers ----------
 

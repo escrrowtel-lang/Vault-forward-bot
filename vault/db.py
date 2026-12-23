@@ -111,6 +111,23 @@ class Database:
     async def delete_account(self, account_id: int) -> None:
         await self.pool.execute("DELETE FROM accounts WHERE id = $1", account_id)
 
+    # ---------- bot admins ----------
+
+    async def list_bot_admins(self) -> list[int]:
+        rows = await self.pool.fetch("SELECT user_id FROM bot_admins ORDER BY user_id")
+        return [r["user_id"] for r in rows]
+
+    async def add_bot_admin(self, user_id: int, added_by: int) -> None:
+        await self.pool.execute(
+            "INSERT INTO bot_admins (user_id, added_by) VALUES ($1, $2) "
+            "ON CONFLICT (user_id) DO NOTHING",
+            user_id, added_by,
+        )
+
+    async def remove_bot_admin(self, user_id: int) -> bool:
+        result = await self.pool.execute("DELETE FROM bot_admins WHERE user_id = $1", user_id)
+        return result.endswith(" 1")
+
     # ---------- tasks ----------
 
     async def create_task(
