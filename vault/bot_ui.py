@@ -16,6 +16,7 @@ from telethon.errors import MessageNotModifiedError, RPCError
 from vault.accounts import AccountError, AccountManager
 from vault.config import Settings
 from vault.db import Database, Task
+from vault.removal import RemovalError, remove_account
 from vault.tasks import Analysis, ChatRef, TaskError, TaskManager, TaskRunner, analyze_source, resolve_chat
 
 log = logging.getLogger("vault.bot")
@@ -116,6 +117,8 @@ class ControlBot:
             await self._show(event, "Cancelled.", MENU)
         elif command in ("/addadmin", "/removeadmin", "/admins"):
             await self._admin_command(event, command)
+        elif command == "/removeaccount":
+            await self._remove_account_command(event)
         else:
             await self._show(event, "Unknown command. Use /menu.", MENU)
 
@@ -200,6 +203,29 @@ class ControlBot:
             self.extra_admins.discard(target)
             await event.respond(f"Removed admin {target}." if removed else "That ID was not an added admin.",
                                 parse_mode=None)
+
+    async def _remove_account_command(self, event) -> None:
+        # Usage: /removeaccount <id> yes   (the word "yes" is required, since task history is deleted)
+        args = event.raw_text.split()[1:]
+        if len(args) != 2 or not args[0].isdigit() or args[1].lower() != "yes":
+            await event.respond("Usage: /removeaccount <account id> yes\n"
+                                "This deletes the account and its task history. Check ids with /menu > Accounts.",
+                                parse_mode=None)
+            return
+        account_id = int(args[0])
+        if self.tasks and any(r.task.account_id == account_id for r in self.tasks.active()):
+            await event.respond("That account has a running or paused task. Stop it first.", parse_mode=None)
+            return
+        try:
+            message = await remove_account(self.settings, self.db, account_id)
+        except RemovalError as exc:
+            await event.respond(f"Not removed: {exc}", parse_mode=None)
+            return
+        client = self.accounts.clients.pop(account_id, None)
+        if client is not None:
+            await client.disconnect()
+        self.accounts.accounts.pop(account_id, None)
+        await event.respond(message, parse_mode=None)
 
     # ---------- helpers ----------
 
