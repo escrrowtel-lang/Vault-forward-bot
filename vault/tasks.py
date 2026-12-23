@@ -1,9 +1,11 @@
 """Original Forward task engine.
 
 Each task belongs to exactly one account and runs its own asyncio loop, so
-tasks on different accounts run simultaneously. Messages are forwarded with
-Telegram's native forwardMessages, which keeps sender, caption and source
-attribution intact. Restricted sources are skipped and reported, never bypassed.
+tasks on different accounts run simultaneously.
+
+Messages are sent as clean copies (no "Forwarded from" header). Captions /
+descriptions on photos, videos and other media are preserved. Restricted
+sources are still skipped and reported, never bypassed.
 
 Delivery guarantees:
 - A message is recorded in processed_items before it is sent and updated after.
@@ -429,12 +431,12 @@ class TaskRunner:
         try:
             results = await self._forward_with_retries(source, dest, ids)
         except ChatForwardsRestrictedError:
-            # Telegram refused forwarding from this source. Record and skip; never work around it.
+            # Telegram refused the source. Record and skip; never work around it.
             for mid in ids:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "skipped",
                                           SKIP_RESTRICTED)
                 self.counters.skipped += 1
-            self.log.warning("forwarding restricted by Telegram for %d message(s)", len(ids))
+            self.log.warning("source restricted by Telegram for %d message(s)", len(ids))
             return
         except (ChatWriteForbiddenError, UserBannedInChannelError) as exc:
             raise TaskError("Destination does not allow this account to post") from exc
@@ -463,57 +465,87 @@ class TaskRunner:
             dest_msg = returned.get(mid)
             if dest_msg is None:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "failed",
-                                          "Telegram returned no forwarded message")
+                                          "Telegram returned no copied message")
                 self.counters.failed += 1
             else:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "sent",
                                           destination_message_id=dest_msg.id)
                 self.counters.sent += 1
-        self.log.info("forwarded batch of %d (sent=%d failed=%d)", len(ids),
-                      self.counters.sent, self.counters.failed)
+        self.log.info("copied batch of %d (sent=%d failed=%d) — source hidden, captions kept",
+                      len(ids), self.counters.sent, self.counters.failed)
+
+    async def _copy_one(self, dest: ChatRef, msg: Message) -> Message | None:
+        """Send a clean copy of one message: no 'Forwarded from' header, caption kept."""
+        caption = msg.text or None
+        entities = msg.entities
+        if msg.media:
+            return await self.client.send_file(
+                dest.entity,
+                file=msg.media,
+                caption=caption,
+                formatting_entities=entities,
+            )
+        if caption:
+            return await self.client.send_message(
+                dest.entity,
+                message=caption,
+                formatting_entities=entities,
+            )
+        return None
 
     async def _forward_with_retries(self, source: ChatRef, dest: ChatRef, ids: list[int]) -> list:
+        """Copy messages one-by-one so the original channel is hidden and captions stay."""
         attempts = self.settings.max_retries_per_batch
-        transient = 0
-        while True:
-            if self._stop.is_set():
-                raise StopRequested
-            try:
-                result = await self.client.forward_messages(
-                    dest.entity, ids, from_peer=source.entity)
-                return list(result) if isinstance(result, list) else [result]
-            except FloodWaitError as exc:
-                # Rate limit: wait exactly what Telegram asks, then retry. This does not
-                # count against the transient-error budget, so a long limit never fails a batch.
-                self.log.warning("FloodWait %ss; waiting before retry", exc.seconds)
-                self.last_error = f"FloodWait {exc.seconds}s; waiting"
-                await self._notify(force=True)
-                await self._sleep(exc.seconds + 1)
-            except SlowModeWaitError as exc:
-                self.log.warning("slow mode wait %ss", exc.seconds)
-                await self._sleep(exc.seconds + 1)
-            except ChatForwardsRestrictedError:
-                raise
-            except RPCError as exc:
-                transient += 1
-                self.log.warning("RPC error on attempt %d/%d: %s", transient, attempts, exc)
-                if transient >= attempts:
+        # Fetch the full message objects for these IDs (needed for media + caption).
+        messages = await self.client.get_messages(source.entity, ids=ids)
+        # get_messages can return None for missing IDs; keep order matching ids.
+        by_id = {m.id: m for m in messages if m is not None}
+        results: list = []
+
+        for mid in ids:
+            msg = by_id.get(mid)
+            if msg is None:
+                results.append(None)
+                continue
+
+            transient = 0
+            while True:
+                if self._stop.is_set():
+                    raise StopRequested
+                try:
+                    sent = await self._copy_one(dest, msg)
+                    results.append(sent)
+                    break
+                except FloodWaitError as exc:
+                    self.log.warning("FloodWait %ss; waiting before retry", exc.seconds)
+                    self.last_error = f"FloodWait {exc.seconds}s; waiting"
+                    await self._notify(force=True)
+                    await self._sleep(exc.seconds + 1)
+                except SlowModeWaitError as exc:
+                    self.log.warning("slow mode wait %ss", exc.seconds)
+                    await self._sleep(exc.seconds + 1)
+                except ChatForwardsRestrictedError:
                     raise
-                await self._sleep(min(2 ** transient, 60))
-            except Exception as exc:  # noqa: BLE001
-                if not is_transport_error(exc):
-                    raise
-                # Telegram 'busy' (WorkerBusyTooLongRetryError) or a dropped connection.
-                # Busy means the server did not run the request, so retrying is safe.
-                # Back off longer than RPC errors, since busy periods can last minutes.
-                transient += 1
-                self.log.warning("Telegram unavailable on attempt %d/%d: %s",
-                                 transient, attempts, exc)
-                self.last_error = f"Telegram busy; retrying ({transient}/{attempts})"
-                if transient >= attempts:
-                    raise
-                await self._notify(force=True)
-                await self._sleep(min(30 * transient, 300))
+                except RPCError as exc:
+                    transient += 1
+                    self.log.warning("RPC error on attempt %d/%d for msg %s: %s",
+                                     transient, attempts, mid, exc)
+                    if transient >= attempts:
+                        raise
+                    await self._sleep(min(2 ** transient, 60))
+                except Exception as exc:  # noqa: BLE001
+                    if not is_transport_error(exc):
+                        raise
+                    transient += 1
+                    self.log.warning("Telegram unavailable on attempt %d/%d for msg %s: %s",
+                                     transient, attempts, mid, exc)
+                    self.last_error = f"Telegram busy; retrying ({transient}/{attempts})"
+                    if transient >= attempts:
+                        raise
+                    await self._notify(force=True)
+                    await self._sleep(min(30 * transient, 300))
+
+        return results
 
     async def _finish(self, status: str) -> None:
         if self._halting:
@@ -537,20 +569,21 @@ class TaskRunner:
 class TaskManager:
     """Creates, controls and restores task runners."""
 
-    def __init__(self, settings: Settings, db: Database,
-                 client_for: Callable[[int], TelegramClient],
-                 label_for: Callable[[int], str],
+    def __init__(self, settings: Settings, db: Database, clients: dict[int, TelegramClient],
                  on_update: ProgressCallback | None = None):
         self.settings = settings
         self.db = db
-        self._client_for = client_for
-        self._label_for = label_for
+        self.clients = clients
         self.on_update = on_update
         self.runners: dict[int, TaskRunner] = {}
 
+    def _label_for(self, account_id: int) -> str:
+        return f"account_{account_id}"
+
     def _runner(self, task: Task) -> TaskRunner:
+        client = self.clients[task.account_id]
         return TaskRunner(
-            settings=self.settings, db=self.db, client=self._client_for(task.account_id),
+            settings=self.settings, db=self.db, client=client,
             task=task, account_label=self._label_for(task.account_id), on_update=self.on_update,
         )
 
