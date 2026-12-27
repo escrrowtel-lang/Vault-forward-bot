@@ -31,6 +31,7 @@ class PendingLogin:
     client: TelegramClient
     phone_code_hash: str | None = None
     account_id: int | None = None
+    reuse: bool = False  # True when re-logging into an existing account (no new slot used)
     extra: dict = field(default_factory=dict)
 
 
@@ -93,37 +94,64 @@ class AccountManager:
 
     # ---------- interactive login ----------
 
-    async def begin_login(self, user_id: int, label: str, phone: str) -> None:
+    async def begin_login(self, user_id: int, label: str, phone: str,
+                          reuse_account_id: int | None = None) -> None:
+        """Start a login. With reuse_account_id, log an existing account in again:
+        it keeps its id and slot, so the account limit is not checked."""
         if not PHONE_RE.match(phone.replace(" ", "")):
             raise AccountError("Phone must be in international format, e.g. +919812345678")
         phone = phone.replace(" ", "")
-        existing = await self.db.count_accounts()
-        if existing >= self.settings.max_accounts:
-            raise AccountError(f"Account limit reached ({self.settings.max_accounts})")
-        if any(a.phone == phone for a in self.accounts.values()):
-            raise AccountError("That phone number is already registered")
 
-        # Session file path needs an id, so reserve the row first.
-        account = await self.db.create_account(label, phone, session_file="")
-        session_file = self.session_path(account.id)
-        await self.db.pool.execute(
-            "UPDATE accounts SET session_file = $2 WHERE id = $1", account.id, session_file
-        )
-        account.session_file = session_file
-        self.accounts[account.id] = account
+        if reuse_account_id is None:
+            existing = await self.db.count_accounts()
+            if existing >= self.settings.max_accounts:
+                raise AccountError(f"Account limit reached ({self.settings.max_accounts})")
+            if any(a.phone == phone for a in self.accounts.values()):
+                raise AccountError("That phone number is already registered")
+            # Session file path needs an id, so reserve the row first.
+            account = await self.db.create_account(label, phone, session_file="")
+            session_file = self.session_path(account.id)
+            await self.db.pool.execute(
+                "UPDATE accounts SET session_file = $2 WHERE id = $1", account.id, session_file
+            )
+            account.session_file = session_file
+            self.accounts[account.id] = account
+        else:
+            account = await self.db.get_account(reuse_account_id)
+            if account is None:
+                raise AccountError("That account no longer exists.")
+            if account.phone != phone:
+                raise AccountError(f"Use this account's own phone number: {account.phone}")
+            # Drop the expired session so the new login writes a fresh one.
+            await self._drop_session(account.id)
+            account.session_file = self.session_path(account.id)
+            self.accounts[account.id] = account
 
-        client = self._client(session_file)
+        client = self._client(self.session_path(account.id))
         try:
             await client.connect()
             sent = await client.send_code_request(phone)
         except Exception:
             await client.disconnect()
-            await self._discard_incomplete(account)
+            if reuse_account_id is None:
+                await self._discard_incomplete(account)
             raise
         self.pending[user_id] = PendingLogin(
             label=label, phone=phone, client=client,
             phone_code_hash=sent.phone_code_hash, account_id=account.id,
+            reuse=reuse_account_id is not None,
         )
+
+    async def _drop_session(self, account_id: int) -> None:
+        """Disconnect an account's client and delete its session files."""
+        old = self.clients.pop(account_id, None)
+        if old is not None:
+            await old.disconnect()
+        base = self.session_path(account_id)
+        for suffix in (".session", ".session-journal"):
+            path = Path(base + suffix)
+            if path.exists():
+                path.unlink()
 
     async def submit_code(self, user_id: int, code: str) -> str:
         """Returns 'ok' when signed in, or 'password' when 2FA is required."""
@@ -148,6 +176,13 @@ class AccountManager:
         if login is None:
             return
         await login.client.disconnect()
+        if login.reuse and login.account_id is not None:
+            # Keep the account row. Its old session was already removed, so it shows as
+            # "not connected" until a re-login succeeds.
+            session = Path(login.client.session.filename)
+            if session.exists():
+                session.unlink()
+            return
         if login.account_id is not None:
             # Remove the half-created account so the 4-account limit is not wasted.
             await self.db.delete_account(login.account_id)

@@ -52,6 +52,7 @@ class ControlBot:
         self.drafts: dict[int, Draft] = {}
         self.awaiting: dict[int, str] = {}  # operator id -> expected text input
         self.pending_labels: dict[int, str] = {}  # operator id -> label during Add Account
+        self.relogin_for: dict[int, int] = {}  # operator id -> existing account id being re-logged
         self.status_msgs: dict[int, tuple[int, int]] = {}  # task id -> (chat, message)
         self.extra_admins: set[int] = set()  # added at runtime with /addadmin
 
@@ -217,6 +218,7 @@ class ControlBot:
     async def _cancel_flow(self, uid: int) -> None:
         self.awaiting.pop(uid, None)
         self.pending_labels.pop(uid, None)
+        self.relogin_for.pop(uid, None)
         self.drafts.pop(uid, None)
         await self.accounts.cancel_login(uid)
 
@@ -238,7 +240,31 @@ class ControlBot:
             marker = " (selected)" if self.selected.get(event.sender_id) == a.id else ""
             lines.append(f"#{a.id} {a.label} {a.phone} - {status}{marker}")
         await self._show(event, "Accounts (max %d):\n%s" % (
-            self.settings.max_accounts, "\n".join(lines)), BACK)
+            self.settings.max_accounts, "\n".join(lines)),
+            [[Button.inline("Re-login an account", b"a:acc_relogin")], BACK])
+
+    async def _act_acc_relogin(self, event, arg: str) -> None:
+        if not arg:
+            accounts = await self.db.list_accounts()
+            if not accounts:
+                await self._show(event, "No accounts yet. Use Add Account.", MENU)
+                return
+            buttons = [[Button.inline(f"Re-login #{a.id} {a.label}", f"a:acc_relogin:{a.id}".encode())]
+                       for a in accounts] + [BACK]
+            await self._show(event, "Choose the account whose session expired. "
+                                    "Its id and slot stay the same, so the account limit is not used.", buttons)
+            return
+        account_id = int(arg)
+        account = await self.db.get_account(account_id)
+        if account is None:
+            raise AccountError("That account no longer exists.")
+        if self.tasks and any(r.task.account_id == account_id for r in self.tasks.active()):
+            raise AccountError("This account has a running or paused task. Stop it first.")
+        self.relogin_for[event.sender_id] = account_id
+        self.pending_labels[event.sender_id] = account.label
+        self.awaiting[event.sender_id] = "acc_phone"
+        await self._show(event, f"Re-login account #{account_id} ({account.label}).\n"
+                                f"Send its phone number, {account.phone}. Send /cancel to stop.", None)
 
     async def _act_acc_pick(self, event, arg: str) -> None:
         if arg:
@@ -258,7 +284,8 @@ class ControlBot:
 
     async def _act_acc_add(self, event, arg: str) -> None:
         if await self.db.count_accounts() >= self.settings.max_accounts:
-            raise AccountError(f"Account limit reached ({self.settings.max_accounts}).")
+            raise AccountError(f"Account limit reached ({self.settings.max_accounts}). "
+                               "Use Re-login on an existing account, or remove one first.")
         self.awaiting[event.sender_id] = "acc_label"
         await self._show(event, "Add account. Send a short label for this account (e.g. 'main').\n"
                                 "Send /cancel to stop.", None)
@@ -451,7 +478,8 @@ class ControlBot:
             await self._show(event, "Send the phone number in international format, e.g. +919812345678.", None)
         elif step == "acc_phone":
             label = self.pending_labels.pop(uid, "account")
-            await self.accounts.begin_login(uid, label, text)
+            reuse = self.relogin_for.pop(uid, None)
+            await self.accounts.begin_login(uid, label, text, reuse_account_id=reuse)
             self.awaiting[uid] = "acc_code"
             await self._show(event, "Telegram sent a login code to that account. Send the code here.", None)
         elif step == "acc_code":
