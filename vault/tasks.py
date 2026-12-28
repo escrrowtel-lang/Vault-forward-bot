@@ -37,6 +37,10 @@ from telethon.errors import (
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
+try:
+    from telethon.errors import FileReferenceExpiredError
+except ImportError:  # older Telethon
+    FileReferenceExpiredError = type("FileReferenceExpiredError", (RPCError,), {})
 from telethon.tl.custom.message import Message
 
 from vault.batching import chunk_ids, drop_already_done
@@ -446,7 +450,7 @@ class TaskRunner:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "sent",
                                           destination_message_id=dest_msg.id)
                 self.counters.sent += 1
-        self.log.info("copied batch of %d (sent=%d failed=%d) — source+caption hidden", len(ids),
+        self.log.info("copied batch of %d (sent=%d failed=%d) — photo/video only, no caption", len(ids),
                       self.counters.sent, self.counters.failed)
 
     async def _copy_one(self, dest: ChatRef, msg: Message) -> Message | None:
@@ -460,54 +464,94 @@ class TaskRunner:
         return None
 
     async def _forward_with_retries(self, source: ChatRef, dest: ChatRef, ids: list[int]) -> list:
-        """Copy media without Forwarded-from header and without captions."""
+        """Copy each photo/video; one failure must not stop the rest of the batch."""
         attempts = self.settings.max_retries_per_batch
         messages = await self.client.get_messages(source.entity, ids=ids)
         by_id = {m.id: m for m in messages if m is not None}
         results: list = []
 
         for mid in ids:
+            if self._stop.is_set():
+                raise StopRequested
+
             msg = by_id.get(mid)
             if msg is None:
                 results.append(None)
                 continue
 
             transient = 0
+            sent = None
             while True:
                 if self._stop.is_set():
                     raise StopRequested
                 try:
                     sent = await self._copy_one(dest, msg)
-                    results.append(sent)
                     break
                 except FloodWaitError as exc:
-                    self.log.warning("FloodWait %ss; waiting before retry", exc.seconds)
+                    # Wait exactly what Telegram asks, then retry same item.
+                    self.log.warning("FloodWait %ss on msg %s; waiting", exc.seconds, mid)
                     self.last_error = f"FloodWait {exc.seconds}s; waiting"
                     await self._notify(force=True)
                     await self._sleep(exc.seconds + 1)
                 except SlowModeWaitError as exc:
-                    self.log.warning("slow mode wait %ss", exc.seconds)
+                    self.log.warning("slow mode wait %ss on msg %s", exc.seconds, mid)
                     await self._sleep(exc.seconds + 1)
+                except FileReferenceExpiredError:
+                    # Re-fetch message so media reference is fresh, then retry.
+                    self.log.warning("file reference expired for msg %s; refetching", mid)
+                    refreshed = await self.client.get_messages(source.entity, ids=mid)
+                    if isinstance(refreshed, list):
+                        refreshed = refreshed[0] if refreshed else None
+                    if refreshed is None:
+                        self.log.error("msg %s gone after file-ref expire; skipping", mid)
+                        sent = None
+                        break
+                    msg = refreshed
+                    by_id[mid] = msg
+                    transient += 1
+                    if transient >= attempts:
+                        self.log.error("msg %s failed after file-ref retries; skipping", mid)
+                        sent = None
+                        break
+                    await self._sleep(2)
                 except ChatForwardsRestrictedError:
                     raise
+                except (ChatWriteForbiddenError, UserBannedInChannelError):
+                    raise
                 except RPCError as exc:
+                    # Per-item RPC failure: skip this message, keep going.
                     transient += 1
-                    self.log.warning("RPC error on attempt %d/%d for msg %s: %s",
-                                     transient, attempts, mid, exc)
+                    self.log.warning("RPC error on msg %s attempt %d/%d: %s",
+                                     mid, transient, attempts, exc)
                     if transient >= attempts:
-                        raise
-                    await self._sleep(min(2 ** transient, 60))
+                        self.log.error("msg %s failed after %d attempts; skipping: %s",
+                                       mid, attempts, exc)
+                        self.last_error = f"msg {mid}: {type(exc).__name__}: {exc}"[:200]
+                        sent = None
+                        break
+                    await self._sleep(min(2 ** transient, 30))
                 except Exception as exc:
                     if not is_transport_error(exc):
-                        raise
+                        # Unknown hard error on this item — skip it, continue batch.
+                        self.log.error("unexpected error on msg %s; skipping: %s", mid, exc)
+                        self.last_error = f"msg {mid}: {exc}"[:200]
+                        sent = None
+                        break
                     transient += 1
-                    self.log.warning("Telegram unavailable on attempt %d/%d for msg %s: %s",
-                                     transient, attempts, mid, exc)
+                    self.log.warning("Telegram unavailable on msg %s attempt %d/%d: %s",
+                                     mid, transient, attempts, exc)
                     self.last_error = f"Telegram busy; retrying ({transient}/{attempts})"
                     if transient >= attempts:
-                        raise
+                        self.log.error("msg %s failed after network retries; skipping", mid)
+                        sent = None
+                        break
                     await self._notify(force=True)
                     await self._sleep(min(30 * transient, 300))
+
+            results.append(sent)
+            # Small pause between media sends so Telegram is less likely to FloodWait.
+            if sent is not None:
+                await self._sleep(1.5)
 
         return results
 
