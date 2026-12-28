@@ -438,9 +438,19 @@ class TaskRunner:
             self.last_error = reason
             self.log.error("batch of %d failed: %s", len(ids), reason)
             return
+        except StopRequested:
+            raise
         except Exception as exc:  # noqa: BLE001
             if not is_transport_error(exc):
-                raise
+                # Unexpected error for this chunk only (e.g. a bad media item). Record it and
+                # keep the task running; one item must not end the whole task.
+                reason = f"{type(exc).__name__}: {exc}"[:500]
+                for mid in ids:
+                    await self.db.mark_result(self.task.id, source.chat_id, mid, "failed", reason)
+                    self.counters.failed += 1
+                self.last_error = reason
+                self.log.exception("unexpected error in batch of %d; continuing", len(ids))
+                return
             # The send may or may not have reached Telegram. Never resend automatically:
             # flag these rows for review and pause so the operator decides.
             reason = f"Telegram did not confirm send after retries: {exc}"[:500]
