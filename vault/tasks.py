@@ -360,27 +360,19 @@ class TaskRunner:
                     self.log.info("skipped message %s: %s", msg.id, verdict.reason)
 
             eligible = drop_already_done(eligible, seen)
-            held = False
             for chunk in chunk_ids(eligible, batch_size):
                 await self._resume.wait()
                 if self._stop.is_set():
                     raise StopRequested
-                if await self._forward_chunk(source, dest, chunk) is False:
-                    held = True
-                    break
+                # An unconfirmed chunk is recorded as needs_review (never resent automatically)
+                # and the task keeps going with the next chunk instead of stopping.
+                await self._forward_chunk(source, dest, chunk)
                 await self.db.update_task_progress(
                     self.task.id, self.cursor, self.counters.sent,
                     self.counters.failed, self.counters.skipped,
                 )
                 await self._notify()
 
-            # Only advance once the whole read batch is recorded. A stop before this
-            # point leaves the cursor behind, so the batch is re-read on resume.
-            if held:
-                # Do not move the cursor: the unsent rest of this read batch is read again
-                # on resume. Messages already recorded are excluded, so nothing is re-sent.
-                await self.pause()
-                continue
             self.cursor = messages[-1].id
             await self.db.update_task_progress(
                 self.task.id, self.cursor, self.counters.sent,
@@ -454,9 +446,9 @@ class TaskRunner:
             reason = f"Telegram did not confirm send after retries: {exc}"[:500]
             for mid in ids:
                 await self.db.mark_result(self.task.id, source.chat_id, mid, "needs_review", reason)
-            self.last_error = "Telegram did not confirm a send; flagged for review. Press Resume."
-            self.log.error("send not confirmed for batch of %d after retries; task will pause", len(ids))
-            return False
+            self.last_error = "Some items were not confirmed by Telegram; flagged needs_review. Task continues."
+            self.log.error("send not confirmed for batch of %d after retries; flagged, continuing", len(ids))
+            return
 
         returned = dict(zip(ids, results))
         for mid in ids:
